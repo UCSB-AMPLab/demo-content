@@ -4,6 +4,16 @@ All notable changes to the telar-demo-content repository.
 
 ## [Unreleased]
 
+### Demo Content (v1.8.4)
+- New bundle for sites on Telar 1.8.4 and later; sites on 1.8.0 to 1.8.3 keep the v1.8.0 bundle
+- colonial-landscapes / paisajes: the ten objects now carry their place of production (`place_of_production` in English, `lugar_de_producción` in Spanish), shown on each object's page
+- Stories, steps, panels, glossary and the allegorical-woman / mujer-alegorica story are unchanged
+
+### Changed
+- The generator carries an objects sheet's own columns into the bundle, under the header the sheet uses and only when filled
+- The generator skips the translated header row in objects and glossary sheets
+- The generator stops with an error naming the story, step and id when a step or panel refers to an object or glossary term the bundle lacks, or to a panel file that does not exist; no bundle is written
+
 ### Demo Content (v1.8.0)
 - New bundle for sites on Telar 1.8.0 and later; sites on 0.9.0 to 1.7.x keep the v0.9.0 bundle
 - colonial-landscapes / paisajes: replaced by the four chapters of *Colonial Landscapes* as a single story, with a title card for each chapter, taken from the Telar reconstructions of the original site in English and Spanish

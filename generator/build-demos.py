@@ -9,7 +9,7 @@ Usage:
     python build-demos.py --version 0.6.0 --bundle-only  # Just demo bundle
     python build-demos.py --iiif-only                  # Just IIIF tiles (no version needed)
 
-Version: v1.8.0
+Version: v1.8.4
 """
 
 import argparse
@@ -33,7 +33,7 @@ except ImportError:
     print("  Install with: pip install markdown")
 
 # Version
-GENERATOR_VERSION = "1.8.0"
+GENERATOR_VERSION = "1.8.4"
 BUNDLE_FORMAT_VERSION = "0.2"
 
 # Paths
@@ -125,6 +125,25 @@ COLUMN_NAME_MAPPING = {
 # Cell values a site's sheet accepts as "yes"
 TRUE_VALUES = {'yes', 'true', 'sí', 'si'}
 
+# The object columns Telar reads or writes itself: a copy of OBJECT_FIELDS in
+# scripts/telar/csv_utils.py of the Telar repository, kept in step with it.
+# Any other column on an objects sheet is the author's own: a site keeps it
+# under the header the sheet gives it and shows it on the object's page, so
+# the bundle carries it the same way.
+OBJECT_FIELDS = {
+    'object_id', 'title', 'creator', 'period', 'medium', 'dimensions',
+    'location', 'credit', 'thumbnail', 'iiif_manifest', 'source_url',
+    'source', 'object_warning', 'object_warning_short', 'year',
+    'object_type', 'subjects', 'is_featured_sample', '_demo',
+    'description', 'featured', 'alt_text',
+    'media_type', 'audio_duration', 'audio_filesize', 'audio_format',
+}
+
+# Header names that count as column names when a sheet's second row is tested
+# for being a translated copy of the header
+_HEADER_NAMES = (set(COLUMN_NAME_MAPPING) | set(COLUMN_NAME_MAPPING.values())
+                 | {'x', 'y', 'zoom'})
+
 
 def normalize_row(row):
     """
@@ -146,6 +165,39 @@ def normalize_row(row):
 # =============================================================================
 # DEMO BUNDLE GENERATION
 # =============================================================================
+
+def is_alias_row(values):
+    """
+    True when a row is the translated copy of the header some sheets carry
+    under it (`id_objeto`, `id_término`, ...), judged as Telar judges it: at
+    least three non-empty cells, and 80% or more of them column names.
+    """
+    cells = [str(v).strip().lower() for v in values if v is not None and str(v).strip()]
+    if len(cells) < 3:
+        return False
+    return sum(1 for c in cells if c in _HEADER_NAMES) / len(cells) >= 0.8
+
+
+def custom_object_columns(fieldnames):
+    """
+    The headers of an objects sheet that are the author's own columns.
+
+    A header is standard when it, or the English name it maps to, is a field
+    Telar reads on objects; the map is applied only to those, as Telar applies
+    it, so an author's own `private` stays `private`. Empty headers and
+    headers starting with `#` are instruction columns and are not carried.
+    """
+    custom = []
+    for header in fieldnames or []:
+        name = (header or '').strip()
+        if not name or name.startswith('#') or name.startswith('_'):
+            continue
+        key = name.lower()
+        if key in OBJECT_FIELDS or COLUMN_NAME_MAPPING.get(key) in OBJECT_FIELDS:
+            continue
+        custom.append(header)
+    return custom
+
 
 def frontmatter_title(content):
     """
@@ -342,8 +394,12 @@ def read_objects_csv(csv_path, base_url):
     try:
         with open(csv_path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
-            for row in reader:
-                row = normalize_row(row)
+            custom_columns = custom_object_columns(reader.fieldnames)
+            for raw_row in reader:
+                # The translated header row under the header is not an object
+                if is_alias_row(raw_row.values()):
+                    continue
+                row = normalize_row(raw_row)
                 object_id = row.get('object_id', '').strip()
                 # Skip empty rows and comment/helper rows
                 if not object_id or object_id.startswith('#'):
@@ -368,6 +424,13 @@ def read_objects_csv(csv_path, base_url):
                 source_value = row.get('source', '').strip()
                 if source_value:
                     obj['source'] = source_value
+
+                # The author's own columns, under the header the sheet uses,
+                # only when filled
+                for header in custom_columns:
+                    value = (raw_row.get(header) or '').strip()
+                    if value:
+                        obj[header.strip()] = value
 
                 # Auto-populate source_url and thumbnail for self-hosted objects
                 if object_id in self_hosted:
@@ -449,7 +512,8 @@ def annotate_carousel_dimensions(content, base_url):
     return re.sub(r":::carousel(.*?):::", annotate_block, content, flags=re.DOTALL)
 
 
-def read_story_csv(csv_path, texts_dir, glossary_terms=None, base_url=DEFAULT_BASE_URL):
+def read_story_csv(csv_path, texts_dir, glossary_terms=None, base_url=DEFAULT_BASE_URL,
+                   errors=None, story_id=""):
     """
     Read a story CSV and return list of steps with embedded layer content.
 
@@ -462,6 +526,9 @@ def read_story_csv(csv_path, texts_dir, glossary_terms=None, base_url=DEFAULT_BA
         texts_dir: Path to the texts/stories/ directory; .md values
                    include the story subdirectory (e.g. paisajes/file.md)
         glossary_terms: Optional dictionary of term_id -> title for glossary link processing
+        errors: Optional list that receives a message for each panel file a step names and
+                the texts folder lacks
+        story_id: The story's id, named in those messages
 
     Returns:
         List of step dicts with layers containing raw markdown content
@@ -527,7 +594,11 @@ def read_story_csv(csv_path, texts_dir, glossary_terms=None, base_url=DEFAULT_BA
                                     content = strip_yaml_frontmatter(raw_content)
                                     title = frontmatter_title(raw_content)
                             else:
-                                print(f"    Warning: Layer file not found: {md_path}")
+                                message = (f"story '{story_id}' step {step_int}: panel file "
+                                           f"'{cell_value}' (layer {i}) does not exist")
+                                if errors is not None:
+                                    errors.append(message)
+                                print(f"    Error: {message}")
                         else:
                             # Inline content directly in CSV cell
                             content = cell_value
@@ -617,8 +688,11 @@ def read_glossary_csv(csv_path):
     try:
         with open(csv_path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
-            for row in reader:
-                row = normalize_row(row)
+            for raw_row in reader:
+                # The translated header row under the header is not a term
+                if is_alias_row(raw_row.values()):
+                    continue
+                row = normalize_row(raw_row)
                 term_id = row.get('term_id', '').strip()
                 # Skip comment/helper rows
                 if not term_id or term_id.startswith('#'):
@@ -658,9 +732,11 @@ def generate_bundle(version, lang, lang_dir, base_url):
         base_url: Base URL for IIIF content
 
     Returns:
-        Tuple of (bundle_dict, warnings_list)
+        Tuple of (bundle_dict, warnings_list, errors_list); the errors are the
+        panel files a step names that do not exist
     """
     warnings = []
+    errors = []
 
     bundle = {
         "_meta": {
@@ -747,12 +823,114 @@ def generate_bundle(version, lang, lang_dir, base_url):
             # texts_stories_dir is the texts/stories/ directory;
             # .md cell values include the story subdirectory
             # (e.g. paisajes/proceso_legal.md), matching stories.py
-            steps = read_story_csv(story_csv, texts_stories_dir, glossary_terms, base_url)
+            steps = read_story_csv(story_csv, texts_stories_dir, glossary_terms, base_url,
+                                   errors=errors, story_id=story_id)
             if steps:
                 bundle["stories"][story_id] = {"steps": steps}
                 print(f"  Story '{story_id}': {len(steps)} steps")
 
-    return bundle, warnings
+    return bundle, warnings, [f"[{lang}] {error}" for error in errors]
+
+
+# The rules below follow scripts/telar/glossary.py and scripts/telar/widgets.py
+# of the Telar repository, so that the check agrees with the build.
+#
+# A link is `[[term]]` or `[[term|display]]`: neither part holds `|` or `]`
+# (find_glossary_links, the regular expression in its docstring).
+GLOSSARY_LINK = re.compile(r'\[\[\s*([^|\]]+?)(?:\s*\|\s*([^|\]]+?))?\s*\]\]')
+
+# A widget block, found in the raw text before markdown (process_widgets);
+# the type is read in lower case, and a glossary callout names its term on an
+# `entry:` line (parse_glossary_widget, parse_key_value_block).
+WIDGET_BLOCK = re.compile(r':::(\w+)\s*\n(.*?)\n:::', re.DOTALL)
+
+# Text shown as written, never linked: a tag, and a code element
+# (_CODE_ELEMENT in glossary.py), whose content stops at the next opening of
+# the same element.
+HTML_TAG = re.compile(r'<[A-Za-z/!](?:[^<>"\']|"[^"]*"|\'[^\']*\')*>')
+CODE_ELEMENT = re.compile(r'<(code|pre|kbd|samp)\b[^>]*>(?:(?!<\1\b).)*?</\1\s*>',
+                          re.DOTALL | re.IGNORECASE)
+FENCED_BLOCK = re.compile(r'^[ ]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ ]{0,3}\1[`~]*[ ]*$|\Z)',
+                          re.DOTALL | re.MULTILINE)
+CODE_SPAN = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)', re.DOTALL)
+
+
+def _blank(match):
+    """The matched text with every character but newlines made a space."""
+    return re.sub(r'[^\n]', ' ', match.group(0))
+
+
+def glossary_links_in(text):
+    """
+    The term ids a markdown text links to, as the build reads them.
+
+    Markdown has not yet been rendered, so what markdown turns into code is
+    blanked first (fenced blocks, code spans) with the HTML tags and code
+    elements written in the text. A backslash escape of a bracket is the
+    bracket once markdown has rendered it, and the build links it, so it is
+    read as the bracket.
+    """
+    text = FENCED_BLOCK.sub(_blank, text or "")
+    text = CODE_SPAN.sub(_blank, text)
+    text = HTML_TAG.sub(_blank, CODE_ELEMENT.sub(_blank, text))
+    text = text.replace('\\[', '[').replace('\\]', ']')
+    return [m.group(1).strip() for m in GLOSSARY_LINK.finditer(text)]
+
+
+def glossary_callouts_in(text):
+    """
+    The entries of the `:::glossary` widgets in a text, as the build reads
+    them; a callout with no `entry:` line gives an empty id.
+    """
+    entries = []
+    for match in WIDGET_BLOCK.finditer(text or ""):
+        if match.group(1).lower() != 'glossary':
+            continue
+        entry = ''
+        for line in match.group(2).strip().split('\n'):
+            line = line.strip()
+            if ':' in line and not line.startswith('#'):
+                key, value = line.split(':', 1)
+                if key.strip() == 'entry':
+                    entry = value.strip()
+        entries.append(entry)
+    return entries
+
+
+def validate_references(bundle, lang):
+    """
+    Return the errors for every step or panel that refers to something the
+    bundle lacks: an object a step shows, or a glossary term a step's text or
+    panel links to with [[term]], [[term|text]] or a `:::glossary` widget.
+    Terms are matched without regard to case, as the build matches them. Each
+    message names the story, the step and the id.
+    """
+    errors = []
+    objects = bundle.get("objects", {})
+    terms = {key.lower() for key in bundle.get("glossary", {})}
+
+    for story_id, story in bundle.get("stories", {}).items():
+        for step in story.get("steps", []):
+            num = step.get("step", "?")
+            obj = step.get("object", "")
+            if obj and obj not in objects:
+                errors.append(
+                    f"[{lang}] story '{story_id}' step {num}: object '{obj}' is not in the bundle")
+
+            found = []
+            for key in ("question", "answer"):
+                found += [(key, t) for t in glossary_links_in(step.get(key, ""))]
+            for key, layer in step.get("layers", {}).items():
+                content = layer.get("content", "")
+                found += [(key, t) for t in glossary_links_in(content)]
+                found += [(f"{key}, glossary widget", t) for t in glossary_callouts_in(content)]
+            for where, term_id in found:
+                if term_id.lower() not in terms:
+                    shown = f"'{term_id}'" if term_id else "(no entry)"
+                    errors.append(
+                        f"[{lang}] story '{story_id}' step {num} ({where}): "
+                        f"glossary term {shown} is not in the bundle")
+    return errors
 
 
 def validate_bundle(bundle, lang):
@@ -859,7 +1037,8 @@ def generate_bundles_for_version(version, base_url=None):
         sys.exit(1)
 
     all_warnings = []
-    bundles_generated = 0
+    all_errors = []
+    pending = []
 
     # Scan each language directory
     for lang_dir in sorted(version_dir.iterdir()):
@@ -872,8 +1051,10 @@ def generate_bundles_for_version(version, base_url=None):
         lang = lang_dir.name
 
         # Generate bundle for this language
-        bundle, warnings = generate_bundle(version, lang, lang_dir, base_url)
+        bundle, warnings, errors = generate_bundle(version, lang, lang_dir, base_url)
         all_warnings.extend(warnings)
+        all_errors.extend(errors)
+        all_errors.extend(validate_references(bundle, lang))
 
         # Validate bundle for common issues
         validation_warnings = validate_bundle(bundle, lang)
@@ -884,15 +1065,24 @@ def generate_bundles_for_version(version, base_url=None):
             all_warnings.append(f"[{lang}] No content found, skipping language")
             continue
 
-        # Write bundle file
-        bundle_path = lang_dir / "telar-demo-bundle.json"
+        pending.append((lang_dir / "telar-demo-bundle.json", bundle))
+
+    # Nothing is written when a bundle refers to something it lacks
+    if all_errors:
+        print("\n" + "=" * 40)
+        print("ERRORS:")
+        for error in all_errors:
+            print(f"  - {error}")
+        print("=" * 40)
+        print("No bundle was written.")
+        sys.exit(1)
+
+    for bundle_path, bundle in pending:
         with open(bundle_path, 'w', encoding='utf-8') as f:
             json.dump(bundle, f, indent=2, ensure_ascii=False)
-
         print(f"  Written: {bundle_path}")
-        bundles_generated += 1
 
-    return bundles_generated > 0, all_warnings
+    return len(pending) > 0, all_warnings
 
 
 # =============================================================================
